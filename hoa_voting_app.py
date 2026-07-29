@@ -1,4 +1,5 @@
 import os
+from supabase import create_client
 import csv
 import random
 import string
@@ -20,6 +21,13 @@ from flask import (
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret")
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"]
+
+supabase = create_client(
+    SUPABASE_URL,
+    SUPABASE_SECRET_KEY,
+)
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -61,6 +69,35 @@ def compute_vote_hash(prev_hash, erf, topic_id, option_id, weight, ts):
     payload = f"{prev_hash}|{erf}|{topic_id}|{option_id}|{weight}|{ts}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+def get_logo_public_url(storage_path):
+
+    if not storage_path:
+        return ""
+
+    try:
+        response = (
+            supabase
+            .storage
+            .from_("logos")
+            .get_public_url(storage_path)
+        )
+
+        if isinstance(response, str):
+            return response
+
+        if isinstance(response, dict):
+            return (
+                response.get("publicUrl")
+                or response.get("publicURL")
+                or ""
+            )
+
+        return ""
+
+    except Exception:
+        return ""
+
+
 def get_hoa_branding(schema):
 
     conn = get_conn()
@@ -80,7 +117,14 @@ def get_hoa_branding(schema):
     )
 
     branding = cur.fetchone()
+
     conn.close()
+
+    if branding and branding["logo_url"]:
+        branding["logo_url"] = get_logo_public_url(
+            branding["logo_url"]
+        )
+
     return branding
 
 # ======================================================
