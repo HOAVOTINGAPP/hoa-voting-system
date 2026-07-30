@@ -383,6 +383,47 @@ BASE_TAIL = """
 """
 
 # ======================================================
+# Voting form template (shared between GET and error re-render)
+#
+# When max_selections == 1 the owner sees radio buttons (single
+# choice, as before). When max_selections > 1 the owner sees
+# checkboxes and may pick up to that many options — this is what
+# lets a topic like "Trustees" with 2 open seats be voted on as
+# ONE topic instead of being split into 2 topics (which previously
+# allowed the same person to effectively be voted for twice).
+# ======================================================
+
+VOTE_TOPIC_TEMPLATE = """
+<div class="card">
+<h2>{{ topic.title }}</h2>
+{% if topic.description %}
+<p>{{ topic.description }}</p>
+{% endif %}
+
+<p><strong>{{ select_label }}</strong></p>
+
+{% if error %}
+<p class="bad">{{ error }}</p>
+{% endif %}
+
+<form method="post">
+{% for o in options %}
+  <p>
+    <label>
+      <input type="{{ 'checkbox' if max_selections > 1 else 'radio' }}"
+             name="option"
+             value="{{ o.id }}"
+             {{ '' if max_selections > 1 else 'required' }}>
+      {{ o.label }}
+    </label>
+  </p>
+{% endfor %}
+<button>Submit Vote</button>
+</form>
+</div>
+"""
+
+# ======================================================
 # Session Guards
 # ======================================================
 
@@ -763,7 +804,7 @@ Public voting link:
 <table>
 
 <tr>
-  <th>ERF</th>
+  <th>ERF/UNIT</th>
   <th>Topic</th>
   <th>Time</th>
 </tr>
@@ -913,7 +954,7 @@ def admin_owners():
 
   <input
       name="search"
-      placeholder="Search ERF, Name or ID Number"
+      placeholder="Search ERF/UNIT, Name or ID Number"
       value="{{ request.args.get('search','') }}"
   >
 
@@ -952,7 +993,7 @@ def admin_owners():
 
 <table>
 <tr>
-  <th>ERF</th>
+  <th>ERF/UNIT</th>
   <th>Name</th>
   <th>ID Number</th>
   <th>Actions</th>
@@ -1004,7 +1045,7 @@ def admin_add_owner():
         id_number = request.form.get("id_number", "").strip()
 
         if not erf:
-            error = "ERF is required"
+            error = "ERF/UNIT is required"
         else:
 
             cur.execute(
@@ -1038,7 +1079,7 @@ def admin_add_owner():
 <form method="post">
 
   <p>
-    <input name="erf" placeholder="ERF">
+    <input name="erf" placeholder="ERF/UNIT">
   </p>
 
   <p>
@@ -1119,7 +1160,7 @@ def admin_edit_owner(erf):
 <form method="post">
 
 <p>
-ERF<br>
+ERF/UNIT<br>
 <input value="{{ owner.erf }}" readonly>
 </p>
 
@@ -1170,7 +1211,7 @@ def admin_delete_owner(erf):
         return render_template_string(
             BASE_HEAD_ADMIN + """
 <div class="card bad">
-Owner cannot be deleted because the ERF is registered for voting.
+Owner cannot be deleted because the ERF/UNIT is registered for voting.
 <br><br>
 <a href="/admin/owners" class="btn">Back</a>
 </div>
@@ -1297,7 +1338,7 @@ def export_owners():
     )
 
     writer.writerow([
-        "ERF",
+        "ERF/UNIT",
         "NAME",
         "ID_NUMBER"
     ])
@@ -1350,19 +1391,19 @@ def admin_registrations():
                 return render_template_string(
                     BASE_HEAD_ADMIN + """
 <div class="card bad">
-ERF not found in owners list.
+ERF/UNIT not found in owners list.
 </div>
 """ + BASE_TAIL
                 )
 
-        # BLOCK if ERF has given proxy to someone else
+        # BLOCK if ERF/UNIT has given proxy to someone else
         cur.execute(
             "SELECT 1 FROM owner_proxies WHERE proxy_erf=%s",
             (erf,)
         )
         proxy_given = cur.fetchone()
 
-        # BLOCK if ERF is a developer proxy
+        # BLOCK if ERF/UNIT is a developer proxy
         cur.execute(
             "SELECT 1 FROM developer_proxies WHERE erf=%s",
             (erf,)
@@ -1374,7 +1415,7 @@ ERF not found in owners list.
             return render_template_string(
                 BASE_HEAD_ADMIN + """
 <div class="card bad">
-This ERF has given its proxy and cannot register.
+This ERF/UNIT has given its proxy and cannot register.
 </div>
 """ + BASE_TAIL
             )
@@ -1421,12 +1462,12 @@ This ERF has given its proxy and cannot register.
 <p class="ok">{{ message }}</p>
 {% endif %}
 <form method="post">
-  <input name="erf" placeholder="ERF">
+  <input name="erf" placeholder="ERF/UNIT">
   <button>Register</button>
 </form>
 <table>
 <tr>
-  <th>ERF</th>
+  <th>ERF/UNIT</th>
   <th>Numeric Proxies</th>
   <th>OTP</th>
   <th>Action</th>
@@ -1495,7 +1536,7 @@ def admin_delete_registration(erf):
 <h2>Cannot Delete Registration</h2>
 
 <p>
-This ERF has already voted and the registration
+This ERF/UNIT has already voted and the registration
 cannot be removed.
 </p>
 
@@ -1627,7 +1668,7 @@ Invalid login credentials
   </p>
 
   <p>
-    <input name="erf" placeholder="ERF">
+    <input name="erf" placeholder="ERF/UNIT">
   </p>
 
   <p>
@@ -1782,9 +1823,9 @@ def admin_owner_proxies():
         proxy = request.form.get("proxy_erf", "").strip().upper()
 
         if not primary or not proxy:
-            error = "Both ERFs are required"
+            error = "Both ERF/UNIT numbers are required"
         elif primary == proxy:
-            error = "Cannot proxy an ERF to itself"
+            error = "Cannot proxy an ERF/UNIT to itself"
         else:
             # Both must exist as owners
             cur.execute(
@@ -1799,7 +1840,7 @@ def admin_owner_proxies():
             x_owner = cur.fetchone()
 
             if not p_owner or not x_owner:
-                error = "Both ERFs must exist in owners"
+                error = "Both ERF/UNIT numbers must exist in owners"
             else:
                 # Proxy ERF must not already be an owner proxy
                 cur.execute(
@@ -1824,7 +1865,7 @@ def admin_owner_proxies():
                 voted = cur.fetchone()
 
                 if already_proxy or dev_proxy or voted:
-                    error = "Proxy ERF is not eligible"
+                    error = "Proxy ERF/UNIT is not eligible"
                 else:
                     # STEP 1 — Insert proxy relationship
                     cur.execute(
@@ -1864,13 +1905,13 @@ def admin_owner_proxies():
 <p class="bad">{{ error }}</p>
 {% endif %}
 <form method="post">
-  <input name="primary_erf" placeholder="Primary ERF">
-  <input name="proxy_erf" placeholder="Proxy ERF">
+  <input name="primary_erf" placeholder="Primary ERF/UNIT">
+  <input name="proxy_erf" placeholder="Proxy ERF/UNIT">
   <button>Add Proxy</button>
 </form>
 
 <table>
-<tr><th>Primary ERF</th><th>Proxy ERF</th><th>Action</th></tr>
+<tr><th>Primary ERF/UNIT</th><th>Proxy ERF/UNIT</th><th>Action</th></tr>
 {% for p in proxies %}
 <tr>
   <td>{{ p.primary_erf }}</td>
@@ -2071,13 +2112,13 @@ def admin_developer():
 <div class="card">
 <h3>Developer Proxies</h3>
 <form method="post" action="/admin/developer/add-proxy">
-  <input name="erf" placeholder="ERF">
+  <input name="erf" placeholder="ERF/UNIT">
   <button>Add Developer Proxy</button>
 </form>
 
 <table>
 <tr>
-  <th>ERF</th>
+  <th>ERF/UNIT</th>
   <th>Action</th>
 </tr>
 
@@ -2368,13 +2409,22 @@ def admin_topics():
         if vote_mode not in ["AGM", "GENERAL"]:
             vote_mode = "AGM"
 
+        try:
+            max_selections = int(request.form.get("max_selections", "1"))
+        except (TypeError, ValueError):
+            max_selections = 1
+
+        if max_selections < 1:
+            max_selections = 1
+
         if title:
             cur.execute(
                 """
-                INSERT INTO topics (title, description, is_open, vote_mode)
-                VALUES (%s, %s, FALSE, %s)
+                INSERT INTO topics
+                    (title, description, is_open, vote_mode, max_selections)
+                VALUES (%s, %s, FALSE, %s, %s)
                 """,
-                (title, description, vote_mode)
+                (title, description, vote_mode, max_selections)
             )
             conn.commit()
 
@@ -2403,18 +2453,34 @@ def admin_topics():
     </select>
   </p>
 
+  <p>
+    Maximum Selections<br>
+    <input type="number" name="max_selections" value="1" min="1" style="width:80px">
+    <br>
+    <small>
+      Number of options an owner may select in this topic
+      (e.g. 2 if voting for 2 trustees). Leave as 1 for a
+      normal single-choice topic.
+    </small>
+  </p>
+
   <button>Create Topic</button>
 </form>
 
 <table>
-<tr><th>Title</th><th>Mode</th><th>Status</th><th>Actions</th></tr>
+<tr><th>Title</th><th>Mode</th><th>Max Selections</th><th>Status</th><th>Actions</th></tr>
 {% for t in topics %}
 <tr>
   <td>{{ t.title }}</td>
   <td>{{ t.vote_mode }}</td>
+  <td>{{ t.max_selections }}</td>
   <td>{{ "OPEN" if t.is_open else "CLOSED" }}</td>
   <td>
 <a href="/admin/topics/{{ t.id }}/options">Options</a> |
+
+{% if not t.is_open %}
+<a href="/admin/topics/{{ t.id }}/edit">Edit</a> |
+{% endif %}
 
 <a href="/admin/topics/{{ t.id }}/export">
   Export Results
@@ -2442,6 +2508,123 @@ def admin_topics():
         topics=topics,
         branding=branding,
     )
+@app.route("/admin/topics/<int:topic_id>/edit", methods=["GET", "POST"])
+def admin_edit_topic(topic_id):
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    set_search_path(cur, schema)
+
+    cur.execute(
+        "SELECT * FROM topics WHERE id=%s",
+        (topic_id,)
+    )
+    topic = cur.fetchone()
+
+    if not topic:
+        conn.close()
+        abort(404)
+
+    # Settings may only be changed while the topic is closed, so an
+    # owner can never vote under one rule and be counted under another.
+    if topic["is_open"]:
+        conn.close()
+        return redirect("/admin/topics")
+
+    error = None
+
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        description = request.form.get("description", "").strip()
+        vote_mode = request.form.get("vote_mode", "AGM").strip().upper()
+
+        if vote_mode not in ["AGM", "GENERAL"]:
+            vote_mode = "AGM"
+
+        try:
+            max_selections = int(request.form.get("max_selections", "1"))
+        except (TypeError, ValueError):
+            max_selections = 1
+
+        if max_selections < 1:
+            max_selections = 1
+
+        if not title:
+            error = "Title is required"
+        else:
+            cur.execute(
+                """
+                UPDATE topics
+                SET title = %s,
+                    description = %s,
+                    vote_mode = %s,
+                    max_selections = %s
+                WHERE id = %s
+                """,
+                (title, description, vote_mode, max_selections, topic_id)
+            )
+            conn.commit()
+
+            conn.close()
+            return redirect("/admin/topics")
+
+    conn.close()
+
+    branding = get_hoa_branding(schema)
+
+    return render_template_string(
+        BASE_HEAD_ADMIN + """
+<div class="card">
+<h2>Edit Topic</h2>
+
+{% if error %}
+<p class="bad">{{ error }}</p>
+{% endif %}
+
+<form method="post">
+  <p>
+    <input name="title" placeholder="Topic title" value="{{ topic.title }}">
+  </p>
+  <p>
+    <textarea name="description" placeholder="Description">{{ topic.description or '' }}</textarea>
+  </p>
+
+  <p>
+    Vote Mode<br>
+    <select name="vote_mode">
+      <option value="AGM" {{ "selected" if topic.vote_mode == "AGM" else "" }}>AGM</option>
+      <option value="GENERAL" {{ "selected" if topic.vote_mode == "GENERAL" else "" }}>GENERAL</option>
+    </select>
+  </p>
+
+  <p>
+    Maximum Selections<br>
+    <input type="number" name="max_selections" value="{{ topic.max_selections }}" min="1" style="width:80px">
+    <br>
+    <small>
+      Number of options an owner may select in this topic
+      (e.g. 2 if voting for 2 trustees).
+    </small>
+  </p>
+
+  <button>Save Changes</button>
+</form>
+
+<br>
+<a href="/admin/topics" class="btn">Back</a>
+</div>
+""" + BASE_TAIL,
+        topic=topic,
+        error=error,
+        branding=branding
+    )
+
 @app.route("/admin/topics/<int:topic_id>/toggle")
 def admin_toggle_topic(topic_id):
     if not session.get("admin_logged_in"):
@@ -2765,15 +2948,61 @@ def vote_topic(hoa, topic_id):
     )
     options = cur.fetchall()
 
+    # How many options the owner may select on this topic.
+    # Defaults to 1 for normal single-choice topics.
+    max_selections = topic["max_selections"] or 1
+    valid_option_ids = {o["id"] for o in options}
+
     if request.method == "POST":
-        option_id = request.form.get("option")
-        if not option_id:
+        raw_option_ids = request.form.getlist("option")
+
+        # De-duplicate in case the same option was somehow submitted twice.
+        seen = []
+        for oid in raw_option_ids:
+            if oid not in seen:
+                seen.append(oid)
+        raw_option_ids = seen
+
+        # Reject anything that isn't a real, valid option for this topic.
+        try:
+            option_ids = [int(oid) for oid in raw_option_ids]
+        except ValueError:
+            option_ids = []
+
+        option_ids = [oid for oid in option_ids if oid in valid_option_ids]
+
+        error = None
+        if not option_ids:
+            error = "Please select at least one option."
+        elif len(option_ids) > max_selections:
+            error = (
+                f"You may select a maximum of {max_selections} "
+                f"option(s) for this topic."
+            )
+
+        if error:
+            branding = get_hoa_branding(schema)
+            select_label = (
+                "Select up to 1 option"
+                if max_selections == 1
+                else f"Select up to {max_selections} options"
+            )
+            result = render_template_string(
+                BASE_HEAD_PUBLIC + VOTE_TOPIC_TEMPLATE + BASE_TAIL,
+                topic=topic,
+                options=options,
+                max_selections=max_selections,
+                select_label=select_label,
+                error=error,
+                branding=branding
+            )
             conn.close()
-            return redirect(f"/vote/{hoa}/{topic_id}")
+            return result
 
-        option_id = int(option_id)
-
-        # Hash chaining (global, deterministic)
+        # Hash chaining (global, deterministic).
+        # Each selected option is recorded as its own vote row, all
+        # carrying the voter's full weight, so results tally correctly
+        # per candidate while still counting as one vote per topic.
         cur.execute(
             """
             SELECT vote_hash
@@ -2783,29 +3012,32 @@ def vote_topic(hoa, topic_id):
             """
         )
         last = cur.fetchone()
-
         prev_hash = last["vote_hash"] if last else GENESIS_HASH
-        ts = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")
 
-        vote_hash = compute_vote_hash(
-            prev_hash,
-            erf,
-            topic_id,
-            option_id,
-            weight,
-            ts
-        )
+        for option_id in option_ids:
+            ts = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")
 
-        cur.execute(
-            """
-            INSERT INTO votes
+            vote_hash = compute_vote_hash(
+                prev_hash,
+                erf,
+                topic_id,
+                option_id,
+                weight,
+                ts
+            )
+
+            cur.execute(
+                """
+                INSERT INTO votes
+                    (topic_id, erf, option_id,
+                     weight, prev_hash, vote_hash, timestamp)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                """,
                 (topic_id, erf, option_id,
-                 weight, prev_hash, vote_hash, timestamp)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)
-            """,
-            (topic_id, erf, option_id,
-             weight, prev_hash, vote_hash, ts)
-        )
+                 weight, prev_hash, vote_hash, ts)
+            )
+
+            prev_hash = vote_hash
 
         conn.commit()
         conn.close()
@@ -2815,25 +3047,19 @@ def vote_topic(hoa, topic_id):
 
     branding = get_hoa_branding(schema)
 
+    select_label = (
+        "Select up to 1 option"
+        if max_selections == 1
+        else f"Select up to {max_selections} options"
+    )
+
     return render_template_string(
-        BASE_HEAD_PUBLIC + """
-<div class="card">
-<h2>{{ topic.title }}</h2>
-<form method="post">
-{% for o in options %}
-  <p>
-    <label>
-      <input type="radio" name="option" value="{{ o.id }}" required>
-      {{ o.label }}
-    </label>
-  </p>
-{% endfor %}
-<button>Submit Vote</button>
-</form>
-</div>
-""" + BASE_TAIL,
+        BASE_HEAD_PUBLIC + VOTE_TOPIC_TEMPLATE + BASE_TAIL,
         topic=topic,
         options=options,
+        max_selections=max_selections,
+        select_label=select_label,
+        error=None,
         branding=branding
     )
 
@@ -3012,7 +3238,7 @@ def export_developer():
     writer.writerow([
         "Base Votes",
         "Configured Proxy Count",
-        "Actual Proxy ERFs",
+        "Actual Proxy ERF/UNITs",
         "Total Weight",
         "Comment"
     ])
@@ -3053,7 +3279,7 @@ def export_registrations():
     writer = csv.writer(out, delimiter=';')
 
     writer.writerow([
-        "ERF",
+        "ERF/UNIT",
         "Numeric Proxies",
         "Eligible",
         "Effective Weight"
