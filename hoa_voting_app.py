@@ -2417,14 +2417,18 @@ def admin_topics():
         if max_selections < 1:
             max_selections = 1
 
+        # Default to Private (secret ballot) unless explicitly set to Public.
+        is_private = request.form.get("is_private", "1") == "1"
+
         if title:
             cur.execute(
                 """
                 INSERT INTO topics
-                    (title, description, is_open, vote_mode, max_selections)
-                VALUES (%s, %s, FALSE, %s, %s)
+                    (title, description, is_open, vote_mode,
+                     max_selections, is_private)
+                VALUES (%s, %s, FALSE, %s, %s, %s)
                 """,
-                (title, description, vote_mode, max_selections)
+                (title, description, vote_mode, max_selections, is_private)
             )
             conn.commit()
 
@@ -2432,6 +2436,11 @@ def admin_topics():
         "SELECT * FROM topics ORDER BY id DESC"
     )
     topics = cur.fetchall()
+
+    cur.execute(
+        "SELECT DISTINCT topic_id FROM votes"
+    )
+    topics_with_votes = {row["topic_id"] for row in cur.fetchall()}
 
     conn.close()
 
@@ -2464,22 +2473,35 @@ def admin_topics():
     </small>
   </p>
 
+  <p>
+    Voting Privacy<br>
+    <select name="is_private">
+      <option value="1" selected>Private (secret ballot — individual votes are not shown to admin)</option>
+      <option value="0">Public (admin can see which owner chose which option)</option>
+    </select>
+  </p>
+
   <button>Create Topic</button>
 </form>
 
 <table>
-<tr><th>Title</th><th>Mode</th><th>Max Selections</th><th>Status</th><th>Actions</th></tr>
+<tr><th>Title</th><th>Mode</th><th>Max Selections</th><th>Privacy</th><th>Status</th><th>Actions</th></tr>
 {% for t in topics %}
 <tr>
   <td>{{ t.title }}</td>
   <td>{{ t.vote_mode }}</td>
   <td>{{ t.max_selections }}</td>
+  <td>{{ "Private" if t.is_private else "Public" }}</td>
   <td>{{ "OPEN" if t.is_open else "CLOSED" }}</td>
   <td>
 <a href="/admin/topics/{{ t.id }}/options">Options</a> |
 
-{% if not t.is_open %}
+{% if not t.is_open and t.id not in topics_with_votes %}
 <a href="/admin/topics/{{ t.id }}/edit">Edit</a> |
+{% endif %}
+
+{% if not t.is_private %}
+<a href="/admin/topics/{{ t.id }}/voters">View Voters</a> |
 {% endif %}
 
 <a href="/admin/topics/{{ t.id }}/export">
@@ -2506,6 +2528,7 @@ def admin_topics():
 </div>
 """ + BASE_TAIL,
         topics=topics,
+        topics_with_votes=topics_with_votes,
         branding=branding,
     )
 @app.route("/admin/topics/<int:topic_id>/edit", methods=["GET", "POST"])
@@ -2537,6 +2560,33 @@ def admin_edit_topic(topic_id):
         conn.close()
         return redirect("/admin/topics")
 
+    # Once any votes exist, Vote Mode, Maximum Selections, and
+    # especially Privacy must be locked — changing Privacy after
+    # votes were cast under one expectation (secret vs attributable)
+    # would break the promise owners voted under.
+    cur.execute(
+        "SELECT 1 FROM votes WHERE topic_id=%s LIMIT 1",
+        (topic_id,)
+    )
+    has_votes = cur.fetchone() is not None
+
+    if has_votes:
+        conn.close()
+        branding = get_hoa_branding(schema)
+        return render_template_string(
+            BASE_HEAD_ADMIN + """
+<div class="card">
+<h2>Edit Topic</h2>
+<p class="bad">
+This topic already has votes recorded, so its Vote Mode, Maximum
+Selections, and Privacy settings can no longer be changed.
+</p>
+<a href="/admin/topics" class="btn">Back</a>
+</div>
+""" + BASE_TAIL,
+            branding=branding
+        )
+
     error = None
 
     if request.method == "POST":
@@ -2555,6 +2605,8 @@ def admin_edit_topic(topic_id):
         if max_selections < 1:
             max_selections = 1
 
+        is_private = request.form.get("is_private", "1") == "1"
+
         if not title:
             error = "Title is required"
         else:
@@ -2564,10 +2616,12 @@ def admin_edit_topic(topic_id):
                 SET title = %s,
                     description = %s,
                     vote_mode = %s,
-                    max_selections = %s
+                    max_selections = %s,
+                    is_private = %s
                 WHERE id = %s
                 """,
-                (title, description, vote_mode, max_selections, topic_id)
+                (title, description, vote_mode,
+                 max_selections, is_private, topic_id)
             )
             conn.commit()
 
@@ -2611,6 +2665,14 @@ def admin_edit_topic(topic_id):
       Number of options an owner may select in this topic
       (e.g. 2 if voting for 2 trustees).
     </small>
+  </p>
+
+  <p>
+    Voting Privacy<br>
+    <select name="is_private">
+      <option value="1" {{ "selected" if topic.is_private else "" }}>Private (secret ballot — individual votes are not shown to admin)</option>
+      <option value="0" {{ "" if topic.is_private else "selected" }}>Public (admin can see which owner chose which option)</option>
+    </select>
   </p>
 
   <button>Save Changes</button>
@@ -2858,6 +2920,180 @@ def export_topic_results(topic_id):
         mimetype="text/csv",
         as_attachment=True,
         download_name=f"{filename}.csv"
+    )
+
+def _fetch_topic_voters(cur, topic_id):
+    cur.execute(
+        """
+        SELECT
+            v.erf,
+            ow.name AS owner_name,
+            string_agg(o.label, ', ' ORDER BY o.id) AS choices,
+            MAX(v.weight) AS weight,
+            MIN(v.timestamp) AS voted_at
+        FROM votes v
+        JOIN options o ON o.id = v.option_id
+        LEFT JOIN owners ow ON ow.erf = v.erf
+        WHERE v.topic_id = %s
+        GROUP BY v.erf, ow.name
+        ORDER BY v.erf
+        """,
+        (topic_id,)
+    )
+    return cur.fetchall()
+
+@app.route("/admin/topics/<int:topic_id>/voters")
+def admin_topic_voters(topic_id):
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    set_search_path(cur, schema)
+
+    cur.execute("SELECT * FROM topics WHERE id=%s", (topic_id,))
+    topic = cur.fetchone()
+
+    if not topic:
+        conn.close()
+        abort(404)
+
+    branding = get_hoa_branding(schema)
+
+    # Defense in depth: even if this URL is guessed or bookmarked,
+    # a Private topic's individual votes are never shown.
+    if topic["is_private"]:
+        conn.close()
+        return render_template_string(
+            BASE_HEAD_ADMIN + """
+<div class="card">
+<h2>Voters — {{ topic.title }}</h2>
+<p class="bad">
+This topic is set to Private. Individual owner votes are not
+available for private topics — only the aggregate totals under
+"Export Results".
+</p>
+<a href="/admin/topics" class="btn">Back</a>
+</div>
+""" + BASE_TAIL,
+            topic=topic,
+            branding=branding
+        )
+
+    rows = _fetch_topic_voters(cur, topic_id)
+    conn.close()
+
+    return render_template_string(
+        BASE_HEAD_ADMIN + """
+<div class="card">
+<h2>Voters — {{ topic.title }}</h2>
+<p class="bad">
+This topic is Public. Choices below are attributable to the
+ERF/UNIT that cast them.
+</p>
+
+<p>
+<a href="/admin/topics/{{ topic.id }}/export-voters" class="btn">
+  Export Voters CSV
+</a>
+</p>
+
+<table>
+<tr>
+  <th>ERF/UNIT</th>
+  <th>Owner</th>
+  <th>Choice(s)</th>
+  <th>Weight</th>
+  <th>Voted At</th>
+</tr>
+{% for r in rows %}
+<tr>
+  <td>{{ r.erf }}</td>
+  <td>{{ r.owner_name or "" }}</td>
+  <td>{{ r.choices }}</td>
+  <td>{{ r.weight }}</td>
+  <td>{{ r.voted_at }}</td>
+</tr>
+{% endfor %}
+</table>
+
+<br>
+<a href="/admin/topics" class="btn">Back</a>
+</div>
+""" + BASE_TAIL,
+        topic=topic,
+        rows=rows,
+        branding=branding
+    )
+
+@app.route("/admin/topics/<int:topic_id>/export-voters")
+def export_topic_voters(topic_id):
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    set_search_path(cur, schema)
+
+    cur.execute("SELECT * FROM topics WHERE id=%s", (topic_id,))
+    topic = cur.fetchone()
+
+    if not topic:
+        conn.close()
+        abort(404)
+
+    # A Private topic's individual votes can never be exported,
+    # regardless of how this endpoint is reached.
+    if topic["is_private"]:
+        conn.close()
+        abort(403)
+
+    rows = _fetch_topic_voters(cur, topic_id)
+    conn.close()
+
+    out = StringIO()
+    writer = csv.writer(out, delimiter=';')
+
+    writer.writerow(["Topic"])
+    writer.writerow([topic["title"]])
+    writer.writerow([])
+
+    writer.writerow([
+        "ERF/UNIT",
+        "Owner",
+        "Choice(s)",
+        "Weight",
+        "Voted At"
+    ])
+
+    for r in rows:
+        writer.writerow([
+            r["erf"],
+            r["owner_name"] or "",
+            r["choices"],
+            r["weight"],
+            r["voted_at"]
+        ])
+
+    filename = (
+        topic["title"]
+        .replace(" ", "_")
+        .replace("/", "_")
+    )
+
+    return send_file(
+        BytesIO(out.getvalue().encode()),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=f"{filename}_voters.csv"
     )
     
 # ======================================================
