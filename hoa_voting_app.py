@@ -5,6 +5,7 @@ import random
 import string
 import hashlib
 from datetime import datetime, date
+from decimal import Decimal, InvalidOperation
 from io import StringIO, BytesIO
 
 import psycopg2
@@ -65,9 +66,300 @@ def generate_otp(length=6):
 
 GENESIS_HASH = "GENESIS"
 
-def compute_vote_hash(prev_hash, erf, topic_id, option_id, weight, ts):
+def fmt_value(v):
+    """
+    Canonical text form of a value weight (always 2 decimals) so the
+    hash computed at vote time and at verify time is identical.
+    """
+    return format(
+        Decimal(str(v)).quantize(Decimal("0.01")),
+        "f"
+    )
+
+def compute_vote_hash(prev_hash, erf, topic_id, option_id, weight, ts,
+                      value_weight=None):
     payload = f"{prev_hash}|{erf}|{topic_id}|{option_id}|{weight}|{ts}"
+
+    # Only votes that carry a value weight (special resolutions) include
+    # it in the hash, so every vote cast before this feature existed
+    # still verifies exactly as before.
+    if value_weight is not None:
+        payload += f"|{fmt_value(value_weight)}"
+
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+def parse_quota(raw):
+    """
+    Parses an Area / PQ value from a CSV or form field.
+    Returns a Decimal with 2 decimals, or None when blank/invalid.
+    """
+    if raw is None:
+        return None
+
+    s = str(raw).strip().replace(" ", "").replace("\u00a0", "")
+
+    if not s:
+        return None
+
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
+
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+
+    if d < 0:
+        return None
+
+    return d.quantize(Decimal("0.01"))
+
+def parse_threshold(raw, default=Decimal("75")):
+    try:
+        d = Decimal(str(raw).strip())
+    except (InvalidOperation, AttributeError):
+        return default
+
+    if d < 1 or d > 100:
+        return default
+
+    return d.quantize(Decimal("0.01"))
+
+# ======================================================
+# SPECIAL RESOLUTION LOGIC
+#
+# Voting model for special resolutions
+#
+# * An owner has ONE vote, however many properties he owns. Owners
+#   with several properties are loaded as one row in the owner
+#   register, with the PQ / Area of all properties added together.
+# * An owner holding proxies votes once, carrying
+#       number = 1 + number of owners who gave him a proxy
+#       value  = own PQ + PQ of each owner who gave him a proxy
+# * Owners who gave a proxy carry 0 / 0 and cannot vote.
+# * Developer: number = base votes + developer proxies,
+#              value  = base quota + PQ of developer proxies.
+#
+# A special resolution passes only when Yes reaches the threshold
+# (default 75%) on BOTH value and number.
+#
+# Denominator ("present or represented"):
+#   Vote mode AGM     -> owners who registered (OTP) for the meeting
+#   Vote mode GENERAL -> all owners (round robin)
+# ======================================================
+
+def build_weight_map(quota, owner_proxy_pairs, dev_proxy_erfs, dev):
+    """
+    Pure function.
+
+    quota              {erf: Decimal PQ}
+    owner_proxy_pairs  [(holder_erf, giver_erf), ...]
+    dev_proxy_erfs     [erf, ...] owners who gave a proxy to the developer
+    dev                None or {"is_active", "base_votes", "base_quota"}
+
+    Returns {erf: (number, value)}
+    """
+    zero = Decimal("0.00")
+
+    holders = {}
+    given = set(dev_proxy_erfs)
+
+    for holder, giver in owner_proxy_pairs:
+        holders.setdefault(holder, []).append(giver)
+        given.add(giver)
+
+    wmap = {}
+
+    for erf, q in quota.items():
+
+        if erf in given:
+            wmap[erf] = (0, zero)
+            continue
+
+        givers = holders.get(erf, [])
+
+        value = q
+        for g in givers:
+            value += quota.get(g, zero)
+
+        wmap[erf] = (1 + len(givers), value)
+
+    if dev and dev["is_active"]:
+
+        value = dev["base_quota"]
+        for e in dev_proxy_erfs:
+            value += quota.get(e, zero)
+
+        wmap["DEVELOPER"] = (
+            dev["base_votes"] + len(dev_proxy_erfs),
+            value
+        )
+
+    return wmap
+
+def special_weight_map(cur):
+    cur.execute("SELECT erf, COALESCE(quota, 0) AS quota FROM owners")
+    quota = {
+        r["erf"]: Decimal(r["quota"])
+        for r in cur.fetchall()
+    }
+
+    cur.execute("SELECT primary_erf, proxy_erf FROM owner_proxies")
+    pairs = [
+        (r["primary_erf"], r["proxy_erf"])
+        for r in cur.fetchall()
+    ]
+
+    cur.execute("SELECT erf FROM developer_proxies")
+    dev_proxy_erfs = [r["erf"] for r in cur.fetchall()]
+
+    cur.execute(
+        """
+        SELECT
+            is_active,
+            COALESCE(base_votes, 0) AS base_votes,
+            COALESCE(base_quota, 0) AS base_quota
+        FROM developer_settings
+        LIMIT 1
+        """
+    )
+    d = cur.fetchone()
+
+    dev = None
+    if d:
+        dev = {
+            "is_active": d["is_active"],
+            "base_votes": d["base_votes"],
+            "base_quota": Decimal(d["base_quota"]),
+        }
+
+    return build_weight_map(quota, pairs, dev_proxy_erfs, dev)
+
+def special_tally(wmap, vote_mode, registered_erfs, vote_rows, threshold):
+    """
+    Pure function.
+
+    vote_rows   [(option_label, number_weight, value_weight), ...]
+    threshold   Decimal percentage, e.g. Decimal("75")
+
+    Returns a dict with the denominators, Yes/No totals, percentages
+    and the PASSED / NOT PASSED outcome.
+    """
+    zero = Decimal("0.00")
+
+    if vote_mode == "AGM":
+        erfs = [e for e in registered_erfs if e in wmap]
+    else:
+        erfs = list(wmap.keys())
+
+    den_n = sum(wmap[e][0] for e in erfs)
+    den_v = sum((wmap[e][1] for e in erfs), zero)
+
+    yes_n = no_n = 0
+    yes_v = no_v = zero
+
+    for label, n, v in vote_rows:
+        label = (label or "").strip().upper()
+        v = Decimal(v) if v is not None else zero
+
+        if label == "YES":
+            yes_n += n
+            yes_v += v
+        elif label == "NO":
+            no_n += n
+            no_v += v
+
+    def pct(a, b):
+        return (Decimal(a) * 100 / Decimal(b)) if b else Decimal("0")
+
+    passed = (
+        den_n > 0
+        and den_v > 0
+        and yes_n * 100 >= threshold * den_n
+        and yes_v * 100 >= threshold * den_v
+    )
+
+    return {
+        "den_n": den_n,
+        "den_v": den_v,
+        "yes_n": yes_n,
+        "yes_v": yes_v,
+        "no_n": no_n,
+        "no_v": no_v,
+        "yes_pct_n": pct(yes_n, den_n),
+        "yes_pct_v": pct(yes_v, den_v),
+        "no_pct_n": pct(no_n, den_n),
+        "no_pct_v": pct(no_v, den_v),
+        "not_voted_n": den_n - yes_n - no_n,
+        "not_voted_v": den_v - yes_v - no_v,
+        "threshold": threshold,
+        "passed": passed,
+    }
+
+def compute_special_results(cur, topic):
+    wmap = special_weight_map(cur)
+
+    cur.execute("SELECT erf FROM registrations")
+    registered = [r["erf"] for r in cur.fetchall()]
+
+    cur.execute(
+        """
+        SELECT o.label, v.weight, v.value_weight
+        FROM votes v
+        JOIN options o ON o.id = v.option_id
+        WHERE v.topic_id = %s
+        """,
+        (topic["id"],)
+    )
+    rows = [
+        (r["label"], r["weight"], r["value_weight"])
+        for r in cur.fetchall()
+    ]
+
+    threshold = Decimal(topic["pass_threshold"] or 75)
+
+    return special_tally(
+        wmap,
+        topic["vote_mode"],
+        registered,
+        rows,
+        threshold
+    )
+
+def create_topic(cur, title, description, vote_mode, max_selections,
+                 is_private, topic_type="ORDINARY",
+                 pass_threshold=Decimal("75")):
+    """
+    Creates a topic and returns its id. A special resolution always
+    gets exactly two options (Yes / No) and a single selection.
+    """
+    if topic_type == "SPECIAL":
+        max_selections = 1
+
+    cur.execute(
+        """
+        INSERT INTO topics
+            (title, description, is_open, vote_mode,
+             max_selections, is_private, topic_type, pass_threshold)
+        VALUES (%s, %s, FALSE, %s, %s, %s, %s, %s)
+        RETURNING id
+        """,
+        (title, description, vote_mode, max_selections,
+         is_private, topic_type, pass_threshold)
+    )
+    topic_id = cur.fetchone()["id"]
+
+    if topic_type == "SPECIAL":
+        cur.execute(
+            "INSERT INTO options (topic_id, label) VALUES (%s, 'Yes')",
+            (topic_id,)
+        )
+        cur.execute(
+            "INSERT INTO options (topic_id, label) VALUES (%s, 'No')",
+            (topic_id,)
+        )
+
+    return topic_id
 
 def get_logo_public_url(storage_path):
 
@@ -265,6 +557,20 @@ button:hover, .btn:hover {
     background: #1d4ed8;
 }
 
+.badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    background: #f3f4f6;
+    color: #374151;
+}
+
+.badge-special {
+    background: #dbeafe;
+    color: #1e3a8a;
+}
+
 </style>
 </head>
 <body>
@@ -359,6 +665,15 @@ th, td {
     text-align: left;
 }
 
+.notice {
+    background: #eff6ff;
+    color: #1e3a8a;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 14px;
+    margin-bottom: 12px;
+}
+
 </style>
 </head>
 <body>
@@ -391,11 +706,20 @@ BASE_TAIL = """
 # lets a topic like "Trustees" with 2 open seats be voted on as
 # ONE topic instead of being split into 2 topics (which previously
 # allowed the same person to effectively be voted for twice).
+#
+# Special resolutions show a banner with the pass threshold.
 # ======================================================
 
 VOTE_TOPIC_TEMPLATE = """
 <div class="card">
 <h2>{{ topic.title }}</h2>
+
+{% if topic.topic_type == 'SPECIAL' %}
+<div class="notice">
+Special resolution: requires {{ '%g' % topic.pass_threshold }}% to pass
+</div>
+{% endif %}
+
 {% if topic.description %}
 <p>{{ topic.description }}</p>
 {% endif %}
@@ -650,13 +974,31 @@ def admin_dashboard():
         """
     )
 
+    registered_erfs = [r["erf"] for r in cur.fetchall()]
+
     registered_weight = 0
 
-    for r in cur.fetchall():
+    for erf in registered_erfs:
         registered_weight += compute_vote_weight(
             cur,
-            r["erf"]
+            erf
         )
+
+#
+# Registered area (PQ), used by special resolutions
+#
+
+    wmap = special_weight_map(cur)
+
+    quorum_total_value = sum(
+        (v for _, v in wmap.values()),
+        Decimal("0.00")
+    )
+
+    quorum_registered_value = sum(
+        (wmap[e][1] for e in registered_erfs if e in wmap),
+        Decimal("0.00")
+    )
 
     conn.close()
 
@@ -665,6 +1007,14 @@ def admin_dashboard():
     if total_weight > 0:
         registration_rate = round(
             (registered_weight / total_weight) * 100,
+            1
+        )
+
+    value_rate = 0
+
+    if quorum_total_value > 0:
+        value_rate = round(
+            (quorum_registered_value / quorum_total_value) * 100,
             1
         )
 
@@ -793,6 +1143,23 @@ Public voting link:
   <td>{{ quorum_status }}</td>
 </tr>
 
+{% if quorum_total_value > 0 %}
+<tr>
+  <td>Total Area (PQ)</td>
+  <td>{{ "{:,.2f}".format(quorum_total_value) }}</td>
+</tr>
+
+<tr>
+  <td>Registered Area (PQ)</td>
+  <td>{{ "{:,.2f}".format(quorum_registered_value) }}</td>
+</tr>
+
+<tr>
+  <td>Registered Area Percentage</td>
+  <td>{{ value_rate }}%</td>
+</tr>
+{% endif %}
+
 </table>
 
 </div>
@@ -840,11 +1207,18 @@ Public voting link:
         quorum_total=quorum_total,
         quorum_status=quorum_status,
         quorum_threshold=quorum_threshold,
+        quorum_total_value=quorum_total_value,
+        quorum_registered_value=quorum_registered_value,
+        value_rate=value_rate,
         recent_votes=recent_votes
     )
     
 # ======================================================
 # OWNERS (CSV UPLOAD / VIEW)
+#
+# CSV columns: ERF/UNIT ; NAME ; ID NUMBER ; AREA (PQ)
+# The AREA column is optional. An owner with several properties
+# is ONE row, with the combined area of all of the properties.
 # ======================================================
 
 @app.route("/admin/owners", methods=["GET", "POST"])
@@ -870,16 +1244,11 @@ def admin_owners():
             if replace_all:
                 cur.execute("DELETE FROM owners")
 
-            content = file.read().decode("utf-8")
-            
-            try:
-                dialect = csv.Sniffer().sniff(
-                    content[:2048],
-                    delimiters=",;"
-                )
-                delimiter = dialect.delimiter
-            except:
-                delimiter = ","
+            # utf-8-sig strips the BOM that Excel adds to CSV files
+            content = file.read().decode("utf-8-sig")
+
+            first_line = content.splitlines()[0] if content else ""
+            delimiter = ";" if ";" in first_line else ","
 
             reader = csv.reader(
                 StringIO(content),
@@ -891,23 +1260,29 @@ def admin_owners():
                 if not row:
                     continue
 
-                if row[0].strip().lower() == "erf":
+                if row[0].strip().lower() in ("erf", "erf/unit"):
                     continue
 
                 erf = row[0].strip().upper()
+
+                if not erf:
+                    continue
+
                 name = row[1].strip() if len(row) > 1 else None
                 id_number = row[2].strip() if len(row) > 2 else None
+                quota = parse_quota(row[3]) if len(row) > 3 else None
 
                 cur.execute(
                     """
-                    INSERT INTO owners (erf, name, id_number)
-                    VALUES (%s, %s, %s)
+                    INSERT INTO owners (erf, name, id_number, quota)
+                    VALUES (%s, %s, %s, %s)
                     ON CONFLICT (erf)
                     DO UPDATE SET
                         name = EXCLUDED.name,
-                        id_number = EXCLUDED.id_number
+                        id_number = EXCLUDED.id_number,
+                        quota = COALESCE(EXCLUDED.quota, owners.quota)
                     """,
-                    (erf, name, id_number)
+                    (erf, name, id_number, quota)
                 )
 
             conn.commit()
@@ -941,6 +1316,11 @@ def admin_owners():
 
     owners = cur.fetchall()
     owner_count = len(owners)
+
+    cur.execute(
+        "SELECT COUNT(*) AS c FROM owners WHERE quota IS NULL"
+    )
+    missing_area = cur.fetchone()["c"]
 
     conn.close()
 
@@ -980,8 +1360,20 @@ def admin_owners():
   </a>
 </p>
 
+{% if missing_area > 0 %}
+<p class="bad">
+{{ missing_area }} owner(s) have no Area (PQ) loaded. Special
+resolutions are calculated on value, so load the Area for every owner.
+</p>
+{% endif %}
+
 <form method="post" enctype="multipart/form-data">
-  <input type="file" name="file"><br><br>
+  <input type="file" name="file"><br>
+  <small>
+    Columns: ERF/UNIT ; Name ; ID Number ; Area (optional).
+    An owner with several properties is one row with the combined Area.
+  </small>
+  <br><br>
 
   <label>
     <input type="checkbox" name="replace_all">
@@ -996,6 +1388,7 @@ def admin_owners():
   <th>ERF/UNIT</th>
   <th>Name</th>
   <th>ID Number</th>
+  <th>Area (PQ)</th>
   <th>Actions</th>
 </tr>
 
@@ -1004,6 +1397,7 @@ def admin_owners():
   <td>{{ o.erf }}</td>
   <td>{{ o.name }}</td>
   <td>{{ o.id_number }}</td>
+  <td>{{ o.quota if o.quota is not none else '' }}</td>
 <td>
   <a href="/admin/owners/edit/{{ o.erf }}">Edit</a>
   |
@@ -1020,6 +1414,7 @@ def admin_owners():
 """ + BASE_TAIL,
         owners=owners,
         owner_count=owner_count,
+        missing_area=missing_area,
         branding=branding
     )
     
@@ -1043,6 +1438,7 @@ def admin_add_owner():
         erf = request.form.get("erf", "").strip().upper()
         name = request.form.get("name", "").strip()
         id_number = request.form.get("id_number", "").strip()
+        quota = parse_quota(request.form.get("quota"))
 
         if not erf:
             error = "ERF/UNIT is required"
@@ -1050,12 +1446,12 @@ def admin_add_owner():
 
             cur.execute(
                 """
-                INSERT INTO owners (erf, name, id_number)
-                VALUES (%s, %s, %s)
+                INSERT INTO owners (erf, name, id_number, quota)
+                VALUES (%s, %s, %s, %s)
                 ON CONFLICT (erf)
                 DO NOTHING
                 """,
-                (erf, name, id_number)
+                (erf, name, id_number, quota)
             )
 
             conn.commit()
@@ -1088,6 +1484,10 @@ def admin_add_owner():
 
   <p>
     <input name="id_number" placeholder="ID Number">
+  </p>
+
+  <p>
+    <input name="quota" placeholder="Area (PQ) of all properties">
   </p>
 
   <button>Save Owner</button>
@@ -1131,15 +1531,17 @@ def admin_edit_owner(erf):
 
         name = request.form.get("name", "").strip()
         id_number = request.form.get("id_number", "").strip()
+        quota = parse_quota(request.form.get("quota"))
 
         cur.execute(
             """
             UPDATE owners
             SET name=%s,
-                id_number=%s
+                id_number=%s,
+                quota=%s
             WHERE erf=%s
             """,
-            (name, id_number, erf)
+            (name, id_number, quota, erf)
         )
 
         conn.commit()
@@ -1172,6 +1574,12 @@ Name<br>
 <p>
 ID Number<br>
 <input name="id_number" value="{{ owner.id_number or '' }}">
+</p>
+
+<p>
+Area (PQ) of all properties<br>
+<input name="quota"
+       value="{{ owner.quota if owner.quota is not none else '' }}">
 </p>
 
 <button>Save Changes</button>
@@ -1320,7 +1728,8 @@ def export_owners():
         SELECT
             erf,
             name,
-            id_number
+            id_number,
+            quota
         FROM owners
         ORDER BY erf
         """
@@ -1340,14 +1749,16 @@ def export_owners():
     writer.writerow([
         "ERF/UNIT",
         "NAME",
-        "ID_NUMBER"
+        "ID_NUMBER",
+        "AREA"
     ])
 
     for o in owners:
         writer.writerow([
             o["erf"],
             o["name"],
-            o["id_number"]
+            o["id_number"],
+            o["quota"] if o["quota"] is not None else ""
         ])
 
     return send_file(
@@ -1565,6 +1976,9 @@ Back
 
 # ======================================================
 # PUBLIC VOTING — LOGIN / LOGOUT (UNIFIED)
+#
+# Voting Type AGM     -> registered owners, OTP
+# Voting Type GENERAL -> all owners, ID number (round robin)
 # ======================================================
 
 @app.route("/vote/<hoa>/login", methods=["GET", "POST"])
@@ -1662,8 +2076,8 @@ Invalid login credentials
   <p>
     Voting Type<br>
     <select name="vote_mode">
-      <option value="AGM">AGM</option>
-      <option value="GENERAL">GENERAL</option>
+      <option value="AGM">AGM (registered owners, OTP)</option>
+      <option value="GENERAL">GENERAL (all owners, ID number)</option>
     </select>
   </p>
 
@@ -2019,6 +2433,7 @@ def admin_developer():
     if request.method == "POST":
         is_active = request.form.get("is_active") == "on"
         base_votes = int(request.form.get("base_votes", "0") or 0)
+        base_quota = parse_quota(request.form.get("base_quota")) or Decimal("0.00")
         comment = request.form.get("comment")
 
         # Count proxies first
@@ -2034,11 +2449,12 @@ def admin_developer():
             UPDATE developer_settings
             SET is_active=%s,
                 base_votes=%s,
+                base_quota=%s,
                 proxy_count=%s,
                 comment=%s
             WHERE id=1
             """,
-            (is_active, base_votes, proxy_count, comment)
+            (is_active, base_votes, base_quota, proxy_count, comment)
         )
 
         if is_active:
@@ -2098,6 +2514,10 @@ def admin_developer():
 
   Base Votes:
   <input type="number" name="base_votes" value="{{ settings.base_votes }}"><br>
+
+  Base Area (PQ) of developer units (special resolutions):
+  <input name="base_quota"
+         value="{{ settings.base_quota if settings.base_quota is not none else 0 }}"><br>
 
   Proxy Count:
   <input type="number" value="{{ settings.proxy_count }}" readonly><br>
@@ -2324,7 +2744,10 @@ def admin_delete_developer_proxy():
 # entitlement.
 #
 # This function determines ONLY the effective voting weight
-# of a single voter.
+# of a single voter, for ORDINARY topics.
+#
+# Special resolutions use special_weight_map() instead, which
+# returns both a number weight and a value (PQ) weight.
 #
 # It does NOT determine the total voting entitlement of the HOA.
 # ======================================================
@@ -2409,6 +2832,13 @@ def admin_topics():
         if vote_mode not in ["AGM", "GENERAL"]:
             vote_mode = "AGM"
 
+        topic_type = request.form.get("topic_type", "ORDINARY").strip().upper()
+
+        if topic_type not in ["ORDINARY", "SPECIAL"]:
+            topic_type = "ORDINARY"
+
+        pass_threshold = parse_threshold(request.form.get("pass_threshold"))
+
         try:
             max_selections = int(request.form.get("max_selections", "1"))
         except (TypeError, ValueError):
@@ -2421,14 +2851,10 @@ def admin_topics():
         is_private = request.form.get("is_private", "1") == "1"
 
         if title:
-            cur.execute(
-                """
-                INSERT INTO topics
-                    (title, description, is_open, vote_mode,
-                     max_selections, is_private)
-                VALUES (%s, %s, FALSE, %s, %s, %s)
-                """,
-                (title, description, vote_mode, max_selections, is_private)
+            create_topic(
+                cur, title, description, vote_mode,
+                max_selections, is_private,
+                topic_type, pass_threshold
             )
             conn.commit()
 
@@ -2455,14 +2881,39 @@ def admin_topics():
   <p><textarea name="description" placeholder="Description"></textarea></p>
 
   <p>
-    Vote Mode<br>
-    <select name="vote_mode">
-      <option value="AGM">AGM</option>
-      <option value="GENERAL">GENERAL</option>
+    Resolution Type<br>
+    <select name="topic_type" id="topic_type" onchange="toggleSpecial()">
+      <option value="ORDINARY">Ordinary</option>
+      <option value="SPECIAL">Special resolution</option>
     </select>
   </p>
 
   <p>
+    Who May Vote (Vote Mode)<br>
+    <select name="vote_mode">
+      <option value="AGM">AGM: registered owners only (OTP)</option>
+      <option value="GENERAL">GENERAL: all owners (ID number, round robin)</option>
+    </select>
+  </p>
+
+  <div id="special_box"
+       style="display:none;border:2px dashed #2563eb;background:#eff6ff;
+              border-radius:8px;padding:12px 14px;margin-bottom:14px;">
+    <strong>Special resolution settings</strong>
+    <p>
+      Pass threshold (%)<br>
+      <input type="number" name="pass_threshold" value="75"
+             min="1" max="100" step="0.01" style="width:90px">
+    </p>
+    <small>
+      Yes and No options are added automatically. The resolution
+      passes only when Yes reaches the threshold on BOTH value (Area)
+      and number of owners. AGM mode is calculated against the owners
+      who registered; GENERAL mode against all owners.
+    </small>
+  </div>
+
+  <p id="maxsel_box">
     Maximum Selections<br>
     <input type="number" name="max_selections" value="1" min="1" style="width:80px">
     <br>
@@ -2484,17 +2935,40 @@ def admin_topics():
   <button>Create Topic</button>
 </form>
 
+<script>
+function toggleSpecial() {
+  var special = document.getElementById('topic_type').value === 'SPECIAL';
+  document.getElementById('special_box').style.display = special ? 'block' : 'none';
+  document.getElementById('maxsel_box').style.display = special ? 'none' : 'block';
+}
+</script>
+
+<p>
+  <a href="/admin/topics/bulk">Add several special resolutions at once</a>
+</p>
+
 <table>
-<tr><th>Title</th><th>Mode</th><th>Max Selections</th><th>Privacy</th><th>Status</th><th>Actions</th></tr>
+<tr><th>Title</th><th>Type</th><th>Mode</th><th>Max Selections</th><th>Privacy</th><th>Status</th><th>Actions</th></tr>
 {% for t in topics %}
 <tr>
   <td>{{ t.title }}</td>
+  <td>
+    {% if t.topic_type == 'SPECIAL' %}
+      <span class="badge badge-special">Special {{ '%g' % t.pass_threshold }}%</span>
+    {% else %}
+      <span class="badge">Ordinary</span>
+    {% endif %}
+  </td>
   <td>{{ t.vote_mode }}</td>
   <td>{{ t.max_selections }}</td>
   <td>{{ "Private" if t.is_private else "Public" }}</td>
   <td>{{ "OPEN" if t.is_open else "CLOSED" }}</td>
   <td>
+{% if t.topic_type == 'SPECIAL' %}
+<a href="/admin/topics/{{ t.id }}/special">Results</a> |
+{% else %}
 <a href="/admin/topics/{{ t.id }}/options">Options</a> |
+{% endif %}
 
 {% if not t.is_open and t.id not in topics_with_votes %}
 <a href="/admin/topics/{{ t.id }}/edit">Edit</a> |
@@ -2504,9 +2978,15 @@ def admin_topics():
 <a href="/admin/topics/{{ t.id }}/voters">View Voters</a> |
 {% endif %}
 
+{% if t.topic_type == 'SPECIAL' %}
+<a href="/admin/topics/{{ t.id }}/special/export">
+  Export Results
+</a> |
+{% else %}
 <a href="/admin/topics/{{ t.id }}/export">
   Export Results
 </a> |
+{% endif %}
 
 <a href="/admin/topics/{{ t.id }}/toggle">
       {{ "Close" if t.is_open else "Open" }}
@@ -2531,6 +3011,97 @@ def admin_topics():
         topics_with_votes=topics_with_votes,
         branding=branding,
     )
+
+@app.route("/admin/topics/bulk", methods=["GET", "POST"])
+def admin_topics_bulk():
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    if request.method == "POST":
+
+        titles = [
+            line.strip()
+            for line in request.form.get("titles", "").splitlines()
+            if line.strip()
+        ]
+
+        vote_mode = request.form.get("vote_mode", "AGM").strip().upper()
+
+        if vote_mode not in ["AGM", "GENERAL"]:
+            vote_mode = "AGM"
+
+        pass_threshold = parse_threshold(request.form.get("pass_threshold"))
+        is_private = request.form.get("is_private", "1") == "1"
+
+        conn = get_conn()
+        cur = conn.cursor()
+        set_search_path(cur, schema)
+
+        for title in titles:
+            create_topic(
+                cur, title, "", vote_mode,
+                1, is_private,
+                "SPECIAL", pass_threshold
+            )
+
+        conn.commit()
+        conn.close()
+
+        return redirect("/admin/topics")
+
+    branding = get_hoa_branding(schema)
+
+    return render_template_string(
+        BASE_HEAD_ADMIN + """
+<div class="card">
+<h2>Add Several Special Resolutions</h2>
+
+<form method="post">
+
+  <p>
+    One resolution per line<br>
+    <textarea name="titles" rows="8" style="width:100%"
+      placeholder="Terminate the managing agent agreement&#10;Appoint a new managing agent"></textarea>
+  </p>
+
+  <p>
+    Who May Vote (Vote Mode)<br>
+    <select name="vote_mode">
+      <option value="AGM">AGM: registered owners only (OTP)</option>
+      <option value="GENERAL">GENERAL: all owners (ID number, round robin)</option>
+    </select>
+  </p>
+
+  <p>
+    Pass threshold (%)<br>
+    <input type="number" name="pass_threshold" value="75"
+           min="1" max="100" step="0.01" style="width:90px">
+  </p>
+
+  <p>
+    Voting Privacy<br>
+    <select name="is_private">
+      <option value="1" selected>Private</option>
+      <option value="0">Public</option>
+    </select>
+  </p>
+
+  <button>Create Resolutions</button>
+
+</form>
+
+<br>
+<a href="/admin/topics" class="btn">Back</a>
+
+</div>
+""" + BASE_TAIL,
+        branding=branding
+    )
+
 @app.route("/admin/topics/<int:topic_id>/edit", methods=["GET", "POST"])
 def admin_edit_topic(topic_id):
     if not session.get("admin_logged_in"):
@@ -2579,7 +3150,7 @@ def admin_edit_topic(topic_id):
 <h2>Edit Topic</h2>
 <p class="bad">
 This topic already has votes recorded, so its Vote Mode, Maximum
-Selections, and Privacy settings can no longer be changed.
+Selections, Privacy and Pass Threshold settings can no longer be changed.
 </p>
 <a href="/admin/topics" class="btn">Back</a>
 </div>
@@ -2605,6 +3176,17 @@ Selections, and Privacy settings can no longer be changed.
         if max_selections < 1:
             max_selections = 1
 
+        is_special = topic["topic_type"] == "SPECIAL"
+
+        if is_special:
+            max_selections = 1
+            pass_threshold = parse_threshold(
+                request.form.get("pass_threshold"),
+                default=Decimal(topic["pass_threshold"] or 75)
+            )
+        else:
+            pass_threshold = topic["pass_threshold"]
+
         is_private = request.form.get("is_private", "1") == "1"
 
         if not title:
@@ -2617,11 +3199,12 @@ Selections, and Privacy settings can no longer be changed.
                     description = %s,
                     vote_mode = %s,
                     max_selections = %s,
-                    is_private = %s
+                    is_private = %s,
+                    pass_threshold = %s
                 WHERE id = %s
                 """,
                 (title, description, vote_mode,
-                 max_selections, is_private, topic_id)
+                 max_selections, is_private, pass_threshold, topic_id)
             )
             conn.commit()
 
@@ -2650,13 +3233,21 @@ Selections, and Privacy settings can no longer be changed.
   </p>
 
   <p>
-    Vote Mode<br>
+    Who May Vote (Vote Mode)<br>
     <select name="vote_mode">
-      <option value="AGM" {{ "selected" if topic.vote_mode == "AGM" else "" }}>AGM</option>
-      <option value="GENERAL" {{ "selected" if topic.vote_mode == "GENERAL" else "" }}>GENERAL</option>
+      <option value="AGM" {{ "selected" if topic.vote_mode == "AGM" else "" }}>AGM: registered owners only (OTP)</option>
+      <option value="GENERAL" {{ "selected" if topic.vote_mode == "GENERAL" else "" }}>GENERAL: all owners (ID number, round robin)</option>
     </select>
   </p>
 
+  {% if topic.topic_type == 'SPECIAL' %}
+  <p>
+    Pass threshold (%)<br>
+    <input type="number" name="pass_threshold"
+           value="{{ '%g' % topic.pass_threshold }}"
+           min="1" max="100" step="0.01" style="width:90px">
+  </p>
+  {% else %}
   <p>
     Maximum Selections<br>
     <input type="number" name="max_selections" value="{{ topic.max_selections }}" min="1" style="width:80px">
@@ -2666,6 +3257,7 @@ Selections, and Privacy settings can no longer be changed.
       (e.g. 2 if voting for 2 trustees).
     </small>
   </p>
+  {% endif %}
 
   <p>
     Voting Privacy<br>
@@ -2734,7 +3326,10 @@ def admin_topic_options(topic_id):
         conn.close()
         abort(404)
 
-    allow_add = not topic["is_open"]
+    # A special resolution always has exactly Yes / No.
+    is_special = topic["topic_type"] == "SPECIAL"
+
+    allow_add = (not topic["is_open"]) and (not is_special)
 
     if request.method == "POST" and allow_add:
         label = request.form.get("label", "").strip()
@@ -2769,6 +3364,8 @@ def admin_topic_options(topic_id):
   <input name="label" placeholder="Option label">
   <button>Add Option</button>
 </form>
+{% elif is_special %}
+<p class="bad">Special resolutions always have the options Yes and No.</p>
 {% else %}
 <p class="bad">Voting is open. Options are locked.</p>
 {% endif %}
@@ -2789,6 +3386,7 @@ def admin_topic_options(topic_id):
         topic=topic,
         options=options,
         allow_add=allow_add,
+        is_special=is_special,
         branding=branding
     )
 
@@ -2920,6 +3518,215 @@ def export_topic_results(topic_id):
         mimetype="text/csv",
         as_attachment=True,
         download_name=f"{filename}.csv"
+    )
+
+# ------------------------------------------------------
+# SPECIAL RESOLUTION RESULTS (screen + CSV)
+# ------------------------------------------------------
+
+@app.route("/admin/topics/<int:topic_id>/special")
+def admin_special_results(topic_id):
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    set_search_path(cur, schema)
+
+    cur.execute("SELECT * FROM topics WHERE id=%s", (topic_id,))
+    topic = cur.fetchone()
+
+    if not topic or topic["topic_type"] != "SPECIAL":
+        conn.close()
+        abort(404)
+
+    t = compute_special_results(cur, topic)
+
+    cur.execute(
+        "SELECT COUNT(*) AS c FROM owners WHERE quota IS NULL"
+    )
+    missing_area = cur.fetchone()["c"]
+
+    conn.close()
+
+    branding = get_hoa_branding(schema)
+
+    return render_template_string(
+        BASE_HEAD_ADMIN + """
+<div class="card">
+
+<h2>{{ topic.title }}</h2>
+
+<p>
+  <span class="badge badge-special">Special resolution</span>
+  &nbsp;Threshold {{ '%g' % t.threshold }}% on value and on number
+</p>
+
+<p>
+{% if topic.vote_mode == 'AGM' %}
+  Calculated against the owners who registered for the meeting (OTP).
+{% else %}
+  Calculated against all owners (round robin, ID number).
+{% endif %}
+</p>
+
+{% if topic.is_open %}
+<p class="bad">Voting is still open. These figures are provisional.</p>
+{% endif %}
+
+{% if missing_area > 0 %}
+<p class="bad">
+{{ missing_area }} owner(s) have no Area (PQ) loaded, so the value
+percentages are not reliable.
+</p>
+{% endif %}
+
+<table>
+<tr>
+  <td>Owners {{ 'present or represented' if topic.vote_mode == 'AGM' else 'in the register' }}</td>
+  <td>{{ t.den_n }}</td>
+</tr>
+<tr>
+  <td>Area (PQ) {{ 'present or represented' if topic.vote_mode == 'AGM' else 'in the register' }}</td>
+  <td>{{ "{:,.2f}".format(t.den_v) }}</td>
+</tr>
+</table>
+
+<table>
+<tr>
+  <th></th>
+  <th>Value (Area)</th>
+  <th>Value %</th>
+  <th>Owners</th>
+  <th>Owners %</th>
+</tr>
+<tr>
+  <td><strong>Yes</strong></td>
+  <td>{{ "{:,.2f}".format(t.yes_v) }}</td>
+  <td>{{ "%.1f"|format(t.yes_pct_v) }}%</td>
+  <td>{{ t.yes_n }}</td>
+  <td>{{ "%.1f"|format(t.yes_pct_n) }}%</td>
+</tr>
+<tr>
+  <td><strong>No</strong></td>
+  <td>{{ "{:,.2f}".format(t.no_v) }}</td>
+  <td>{{ "%.1f"|format(t.no_pct_v) }}%</td>
+  <td>{{ t.no_n }}</td>
+  <td>{{ "%.1f"|format(t.no_pct_n) }}%</td>
+</tr>
+<tr>
+  <td>Not voted</td>
+  <td>{{ "{:,.2f}".format(t.not_voted_v) }}</td>
+  <td></td>
+  <td>{{ t.not_voted_n }}</td>
+  <td></td>
+</tr>
+</table>
+
+<br>
+
+{% if t.passed %}
+<p class="ok">
+PASSED: Yes is at or above {{ '%g' % t.threshold }}% on value
+({{ "%.1f"|format(t.yes_pct_v) }}%) and on number ({{ "%.1f"|format(t.yes_pct_n) }}%)
+</p>
+{% else %}
+<p class="bad">
+NOT PASSED: Yes must reach {{ '%g' % t.threshold }}% on both value
+({{ "%.1f"|format(t.yes_pct_v) }}%) and number ({{ "%.1f"|format(t.yes_pct_n) }}%)
+</p>
+{% endif %}
+
+<p>
+  <a href="/admin/topics/{{ topic.id }}/special/export" class="btn">Export results CSV</a>
+  <a href="/admin/topics" class="btn">Back</a>
+</p>
+
+</div>
+""" + BASE_TAIL,
+        topic=topic,
+        t=t,
+        missing_area=missing_area,
+        branding=branding
+    )
+
+@app.route("/admin/topics/<int:topic_id>/special/export")
+def export_special_results(topic_id):
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+
+    schema = session.get("hoa_schema")
+    if not schema:
+        abort(403)
+
+    conn = get_conn()
+    cur = conn.cursor()
+    set_search_path(cur, schema)
+
+    cur.execute("SELECT * FROM topics WHERE id=%s", (topic_id,))
+    topic = cur.fetchone()
+
+    if not topic or topic["topic_type"] != "SPECIAL":
+        conn.close()
+        abort(404)
+
+    t = compute_special_results(cur, topic)
+
+    conn.close()
+
+    out = StringIO()
+    writer = csv.writer(out, delimiter=';')
+
+    writer.writerow(["Special resolution"])
+    writer.writerow([topic["title"]])
+    writer.writerow([])
+
+    writer.writerow(["Threshold %", f"{t['threshold']:.2f}"])
+    writer.writerow([
+        "Calculated against",
+        "Registered owners (AGM)" if topic["vote_mode"] == "AGM"
+        else "All owners (round robin)"
+    ])
+    writer.writerow(["Owners in denominator", t["den_n"]])
+    writer.writerow(["Area in denominator", f"{t['den_v']:.2f}"])
+    writer.writerow([])
+
+    writer.writerow([
+        "Option", "Value", "Value %", "Owners", "Owners %"
+    ])
+    writer.writerow([
+        "Yes",
+        f"{t['yes_v']:.2f}", f"{t['yes_pct_v']:.1f}",
+        t["yes_n"], f"{t['yes_pct_n']:.1f}"
+    ])
+    writer.writerow([
+        "No",
+        f"{t['no_v']:.2f}", f"{t['no_pct_v']:.1f}",
+        t["no_n"], f"{t['no_pct_n']:.1f}"
+    ])
+    writer.writerow([
+        "Not voted",
+        f"{t['not_voted_v']:.2f}", "",
+        t["not_voted_n"], ""
+    ])
+    writer.writerow([])
+    writer.writerow(["Result", "PASSED" if t["passed"] else "NOT PASSED"])
+
+    filename = (
+        topic["title"]
+        .replace(" ", "_")
+        .replace("/", "_")
+    )
+
+    return send_file(
+        BytesIO(out.getvalue().encode()),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=f"{filename}_special.csv"
     )
 
 def _fetch_topic_voters(cur, topic_id):
@@ -3131,6 +3938,12 @@ def vote_topic(hoa, topic_id):
 
     erf = session["voter_erf"]
 
+    # A voter may only vote on topics of the mode they logged in with
+    # (AGM = registered owners, GENERAL = all owners).
+    if topic["vote_mode"] != session.get("vote_mode", "AGM"):
+        conn.close()
+        abort(404)
+
     # Duplicate vote prevention (legacy behaviour)
     cur.execute(
         """
@@ -3155,7 +3968,18 @@ def vote_topic(hoa, topic_id):
             branding=branding
         )
 
-    if topic["vote_mode"] == "GENERAL":
+    is_special = topic["topic_type"] == "SPECIAL"
+
+    # Number weight (weight) and value weight (PQ, special resolutions
+    # only). Ordinary topics keep value_weight = None.
+    value_weight = None
+
+    if is_special:
+        number_weight, value_weight = special_weight_map(cur).get(
+            erf, (0, Decimal("0.00"))
+        )
+        weight = number_weight
+    elif topic["vote_mode"] == "GENERAL":
         weight = 1
     else:
         weight = compute_vote_weight(cur, erf)
@@ -3186,7 +4010,7 @@ def vote_topic(hoa, topic_id):
 
     # How many options the owner may select on this topic.
     # Defaults to 1 for normal single-choice topics.
-    max_selections = topic["max_selections"] or 1
+    max_selections = 1 if is_special else (topic["max_selections"] or 1)
     valid_option_ids = {o["id"] for o in options}
 
     if request.method == "POST":
@@ -3259,18 +4083,21 @@ def vote_topic(hoa, topic_id):
                 topic_id,
                 option_id,
                 weight,
-                ts
+                ts,
+                value_weight
             )
 
             cur.execute(
                 """
                 INSERT INTO votes
                     (topic_id, erf, option_id,
-                     weight, prev_hash, vote_hash, timestamp)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                     weight, value_weight,
+                     prev_hash, vote_hash, timestamp)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                 """,
                 (topic_id, erf, option_id,
-                 weight, prev_hash, vote_hash, ts)
+                 weight, value_weight,
+                 prev_hash, vote_hash, ts)
             )
 
             prev_hash = vote_hash
@@ -3338,7 +4165,8 @@ def admin_verify():
             v["topic_id"],
             v["option_id"],
             v["weight"],
-            hash_ts
+            hash_ts,
+            v.get("value_weight")
         )
 
         if expected != v["vote_hash"]:
@@ -3410,7 +4238,8 @@ def export_results():
         SELECT
             t.title AS topic,
             o.label AS option,
-            SUM(v.weight) AS total_votes
+            SUM(v.weight) AS total_votes,
+            SUM(v.value_weight) AS total_value
         FROM votes v
         JOIN topics t ON t.id = v.topic_id
         JOIN options o ON o.id = v.option_id
@@ -3424,9 +4253,14 @@ def export_results():
 
     out = StringIO()
     writer = csv.writer(out, delimiter=';')
-    writer.writerow(["Topic", "Option", "Total Votes"])
+    writer.writerow(["Topic", "Option", "Total Votes", "Total Value (Area)"])
     for r in rows:
-        writer.writerow([r["topic"], r["option"], r["total_votes"]])
+        writer.writerow([
+            r["topic"],
+            r["option"],
+            r["total_votes"],
+            r["total_value"] if r["total_value"] is not None else ""
+        ])
 
     return send_file(
         BytesIO(out.getvalue().encode()),
@@ -3511,6 +4345,8 @@ def export_registrations():
     )
     regs = cur.fetchall()
 
+    wmap = special_weight_map(cur)
+
     out = StringIO()
     writer = csv.writer(out, delimiter=';')
 
@@ -3518,10 +4354,12 @@ def export_registrations():
         "ERF/UNIT",
         "Numeric Proxies",
         "Eligible",
-        "Effective Weight"
+        "Effective Weight",
+        "Effective Area (PQ)"
     ])
 
     total_weight = 0
+    total_value = Decimal("0.00")
 
     for r in regs:
 
@@ -3531,17 +4369,23 @@ def export_registrations():
 
         eligible = "Y" if weight > 0 else "N"
 
+        value = wmap.get(r["erf"], (0, Decimal("0.00")))[1]
+
         total_weight += weight
+        total_value += value
 
         writer.writerow([
             r["erf"],
             numeric,
             eligible,
-            weight
+            weight,
+            f"{value:.2f}"
         ])
 
     writer.writerow([])
-    writer.writerow(["TOTAL", "", "", total_weight])
+    writer.writerow([
+        "TOTAL", "", "", total_weight, f"{total_value:.2f}"
+    ])
 
     conn.close()
 
@@ -3671,6 +4515,7 @@ def admin_reset():
             UPDATE developer_settings
             SET is_active=FALSE,
                 base_votes=0,
+                base_quota=0,
                 proxy_count=0,
                 comment=NULL
             WHERE id=1
